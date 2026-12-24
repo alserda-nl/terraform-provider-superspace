@@ -25,6 +25,7 @@ var (
 	_ resource.ResourceWithConfigure      = (*recordResource)(nil)
 	_ resource.ResourceWithModifyPlan     = (*recordResource)(nil)
 	_ resource.ResourceWithValidateConfig = (*recordResource)(nil)
+	_ resource.ResourceWithImportState    = (*recordResource)(nil)
 )
 
 // defaultTTL is the TTL the API itself gives a record that names none.
@@ -87,17 +88,17 @@ func (r *recordResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				PlanModifiers: []planmodifier.String{keepSpelling(sameValueSpelling)},
 			},
 			"ttl": schema.Int64Attribute{
-				MarkdownDescription: fmt.Sprintf("The TTL in seconds, %d when left out.", defaultTTL),
+				MarkdownDescription: fmt.Sprintf("The TTL in seconds, from %d to %d; %d when left out.", minTTL, maxTTL, defaultTTL),
 				Optional:            true,
 				Computed:            true,
 				Default:             int64default.StaticInt64(defaultTTL),
 			},
-			"priority": optionalInteger("The priority of an `MX` or `SRV` record."),
-			"weight":   optionalInteger("The weight of an `SRV` record."),
-			"port":     optionalInteger("The port of an `SRV` record."),
-			"flags":    optionalInteger("The flags of a `CAA` record."),
+			"priority": optionalInteger("The priority of an `MX` or `SRV` record: required for those types, not allowed for others."),
+			"weight":   optionalInteger(fmt.Sprintf("The weight of an `SRV` record, at most %d: required for that type, not allowed for others.", maxWeight)),
+			"port":     optionalInteger("The port of an `SRV` record: required for that type, not allowed for others."),
+			"flags":    optionalInteger("The flags of a `CAA` record: required for that type, not allowed for others."),
 			"tag": schema.StringAttribute{
-				MarkdownDescription: "The tag of a `CAA` record.",
+				MarkdownDescription: "The tag of a `CAA` record: required for that type, not allowed for others.",
 				Optional:            true,
 			},
 		},

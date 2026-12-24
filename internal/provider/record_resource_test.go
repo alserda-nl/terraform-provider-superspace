@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -234,6 +235,60 @@ func TestRecordResource_FindKeepsARecordTheZonesReadLacked(t *testing.T) {
 	require.Len(t, read.Records, 1)
 	assert.Equal(t, record.ID, read.Records[0].ID)
 	assert.Len(t, fake.Requests(), sent, "a read after find sends nothing")
+}
+
+func TestRecordResource_ChecksTheConfigurationAtApply(t *testing.T) {
+	recordsSchema, objectType := recordSchema(t)
+	quoted := modelOf("TXT", "www", `"text"`)
+	planned := tfsdk.State{Schema: recordsSchema, Raw: tftypes.NewValue(objectType, nil)}
+	require.Empty(t, planned.Set(t.Context(), quoted))
+	config := tfsdk.Config{Schema: recordsSchema, Raw: planned.Raw}
+	plan := tfsdk.Plan{Schema: recordsSchema, Raw: planned.Raw}
+
+	cases := []struct {
+		name  string
+		apply func(*recordResource) diag.Diagnostics
+	}{
+		{
+			name: "Create",
+			apply: func(subject *recordResource) diag.Diagnostics {
+				resp := &resource.CreateResponse{State: tfsdk.State{Schema: recordsSchema, Raw: tftypes.NewValue(objectType, nil)}}
+				subject.Create(t.Context(), resource.CreateRequest{Config: config, Plan: plan}, resp)
+
+				return resp.Diagnostics
+			},
+		},
+		{
+			name: "Update",
+			apply: func(subject *recordResource) diag.Diagnostics {
+				resp := &resource.UpdateResponse{State: planned}
+				subject.Update(t.Context(), resource.UpdateRequest{
+					Config: config,
+					Plan:   plan,
+					State:  planned,
+				}, resp)
+
+				return resp.Diagnostics
+			},
+		},
+	}
+
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			fake := fakesuperspace.New(t)
+			fake.SeedZone("example.com")
+			apiClient := fakeClient(t, fake)
+			subject := &recordResource{data: &providerData{client: apiClient, zones: newZones(apiClient)}}
+
+			actual := testCase.apply(subject).Errors()
+
+			require.Len(t, actual, 1, "%s with a quoted TXT value", testCase.name)
+			withPath, ok := actual[0].(diag.DiagnosticWithPath)
+			require.True(t, ok, "no attribute on %q", actual[0].Summary())
+			assert.Equal(t, "value", withPath.Path().String())
+			assert.Empty(t, fake.Requests())
+		})
+	}
 }
 
 func TestRecordResource_CreateLogsWhichRecord(t *testing.T) {

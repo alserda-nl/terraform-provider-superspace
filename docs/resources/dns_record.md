@@ -51,6 +51,25 @@ resource "superspace_dns_record" "shop" {
 }
 ```
 
+## Import
+
+A record is imported by `zone/name/type`, by `zone/name/type/value` when the name holds several records of that type, or by `zone/record-id`. An empty name or `@` is the zone's root. The type is in capitals.
+
+```shell
+# By name and type, when the zone holds one such record; @ is the zone's root.
+terraform import superspace_dns_record.mail example.com/@/MX
+
+# By value as well, when the name holds more than one.
+terraform import superspace_dns_record.www example.com/www/A/192.0.2.1
+
+# By the record's ID.
+terraform import superspace_dns_record.www example.com/xxxxxxxx-0000-4000-8000-xxxxxxxxxxxx
+```
+
+An `import` block takes the same IDs.
+
+A record that shares its value with another, such as two `MX` records with one host and two priorities, is imported by `zone/record-id` only, and so is a record whose name holds a slash.
+
 ## Spellings
 
 A dot after a CNAME's value, capitals in a zone, a name or a host name, and `@` for the zone's root are spellings of the same thing, and never a change.
@@ -87,12 +106,12 @@ The same can happen when one apply changes a record to another value while anoth
 
 ### Optional
 
-- `flags` (Number) The flags of a `CAA` record.
-- `port` (Number) The port of an `SRV` record.
-- `priority` (Number) The priority of an `MX` or `SRV` record.
-- `tag` (String) The tag of a `CAA` record.
-- `ttl` (Number) The TTL in seconds, 14400 when left out.
-- `weight` (Number) The weight of an `SRV` record.
+- `flags` (Number) The flags of a `CAA` record: required for that type, not allowed for others.
+- `port` (Number) The port of an `SRV` record: required for that type, not allowed for others.
+- `priority` (Number) The priority of an `MX` or `SRV` record: required for those types, not allowed for others.
+- `tag` (String) The tag of a `CAA` record: required for that type, not allowed for others.
+- `ttl` (Number) The TTL in seconds, from 30 to 604799; 14400 when left out.
+- `weight` (Number) The weight of an `SRV` record, at most 100: required for that type, not allowed for others.
 
 ### Read-Only
 
