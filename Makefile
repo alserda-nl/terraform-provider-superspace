@@ -9,11 +9,16 @@ lint: ## Run golangci-lint
 
 .PHONY: test
 test: ## Run every test: the unit tests, and Terraform against the fake (needs terraform)
-	@TF_ACC=1 go test -count=1 -race -timeout 20m ./...
+	@SUPERSPACE_REAL_API= TF_ACC=1 go test -count=1 -race -timeout 20m ./...
+
+.PHONY: test-zone
+test-zone: ## Run the acceptance tests against the zone SUPERSPACE_TEST_ZONE names
+	@test -n "$$SUPERSPACE_API_KEY" && test -n "$$SUPERSPACE_TEST_ZONE" || { echo "test-zone needs SUPERSPACE_API_KEY and SUPERSPACE_TEST_ZONE"; exit 1; }
+	@SUPERSPACE_REAL_API=1 TF_ACC=1 go test -count=1 -v -timeout 60m ./testacc/...
 
 .PHONY: cover
 cover: ## Run every test and print how much of the provider's code they cover
-	@TF_ACC=1 go test -count=1 -race -timeout 20m -coverpkg=./internal/... -coverprofile=coverage.out ./...
+	@SUPERSPACE_REAL_API= TF_ACC=1 go test -count=1 -race -timeout 20m -coverpkg=./internal/... -coverprofile=coverage.out ./...
 	@go tool cover -func=coverage.out | tail -n 1
 
 .PHONY: docs
