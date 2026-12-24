@@ -120,7 +120,7 @@ func (p *superspaceProvider) Configure(ctx context.Context, req provider.Configu
 }
 
 func (p *superspaceProvider) Resources(context.Context) []func() resource.Resource {
-	return nil
+	return []func() resource.Resource{newRecordResource}
 }
 
 func (p *superspaceProvider) DataSources(context.Context) []func() datasource.DataSource {
