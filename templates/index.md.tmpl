@@ -1,0 +1,27 @@
+---
+page_title: "Provider: Superspace"
+description: |-
+  {{ .Description | plainmarkdown | trimspace | prefixlines "  " }}
+---
+
+# Superspace Provider
+
+{{ .Description | trimspace }}
+
+It is tested with Terraform 1.10 and with the latest version. The example's `ephemeral` variable needs 1.10 or later.
+
+## Example Usage
+
+{{ tffile .ExampleFile }}
+
+## The API key
+
+The provider sends an API key, which is made in Superspace's dashboard under the user's API keys. A key reaches every zone its user reaches: there is no key for one zone, and no read-only key.
+
+Give it as `api_key`, as the example does, from a variable that is `sensitive` and `ephemeral`, so that neither the configuration nor a saved plan file holds it. The environment variable `SUPERSPACE_API_KEY` does the same without an argument in the provider block.
+
+## Superspace's request limit
+
+Superspace limits how many requests it takes in a period, and answers 429 above that. The provider then waits and tries again, for up to 11 minutes. A plan or apply that seems to hang may be waiting: with `TF_LOG_PROVIDER=WARN` set before the run, each wait shows as a line with its length.
+
+{{ .SchemaMarkdown | trimspace }}
