@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/providerserver"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
@@ -157,6 +158,17 @@ func (b *backend) answerOnce(t *testing.T, matches func(*http.Request) bool, sta
 	})
 }
 
+// delayOnce passes the first request that matches on to the fake after wait.
+func (b *backend) delayOnce(t *testing.T, matches func(*http.Request) bool, wait time.Duration) {
+	t.Helper()
+	require.NotNil(t, b.fake, "delayOnce needs a fake")
+
+	b.proxy.once(matches, func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(wait)
+		b.proxy.forward.ServeHTTP(w, r)
+	})
+}
+
 // answerOnceAfter passes the first request that matches on to the fake, then answers it with status and an empty body.
 func (b *backend) answerOnceAfter(t *testing.T, matches func(*http.Request) bool, status int) {
 	t.Helper()
@@ -224,8 +236,8 @@ func factories(t *testing.T) map[string]func() (tfprotov6.ProviderServer, error)
 	return providers
 }
 
-// recordWarnings returns factories that record the summary of every warning an apply returns, and
-// fail the test on one whose summary starts with none of allowed.
+// recordWarnings returns factories that record the warnings of plans and the summaries of those of applies,
+// and fail the test on an apply's warning whose summary starts with none of allowed.
 func recordWarnings(t *testing.T, allowed ...string) (map[string]func() (tfprotov6.ProviderServer, error), *recordedWarnings) {
 	recorded := &recordedWarnings{}
 
@@ -243,12 +255,34 @@ func recordWarnings(t *testing.T, allowed ...string) (map[string]func() (tfproto
 	}, recorded
 }
 
-// recordedWarnings are the summaries of the warnings applies returned.
+// recordedWarnings are the summaries of the warnings applies returned, and the warnings of plans.
 type recordedWarnings struct {
-	// mutex guards summaries, as the provider's calls come in on Terraform's goroutines.
+	// mutex guards summaries and plans, as the provider's calls come in on Terraform's goroutines.
 	mutex sync.Mutex
 	// summaries are the warnings' summaries, in the order they came.
 	summaries []string
+	// plans are the warnings of plans, which fail no test by themselves.
+	plans []*tfprotov6.Diagnostic
+}
+
+// addPlanned records the warnings among a plan's diagnostics.
+func (r *recordedWarnings) addPlanned(diagnostics []*tfprotov6.Diagnostic) {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+
+	for _, diagnostic := range diagnostics {
+		if diagnostic.Severity == tfprotov6.DiagnosticSeverityWarning {
+			r.plans = append(r.plans, diagnostic)
+		}
+	}
+}
+
+// planned returns the warnings plans returned, those of the plan an apply makes included.
+func (r *recordedWarnings) planned() []*tfprotov6.Diagnostic {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+
+	return slices.Clone(r.plans)
 }
 
 // add records the warnings among diagnostics.
@@ -263,6 +297,16 @@ func (r *recordedWarnings) add(diagnostics []*tfprotov6.Diagnostic) {
 	}
 }
 
+// has reports whether a warning came whose summary starts with start.
+func (r *recordedWarnings) has(start string) bool {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+
+	return slices.ContainsFunc(r.summaries, func(summary string) bool {
+		return strings.HasPrefix(summary, start)
+	})
+}
+
 // warningsRecorder is the provider's server, recording the warnings recordWarnings names.
 type warningsRecorder struct {
 	// ProviderServer is the provider's own server, which answers every call.
@@ -275,6 +319,15 @@ type warningsRecorder struct {
 	allowed []string
 	// recorded is where the warnings go.
 	recorded *recordedWarnings
+}
+
+func (s warningsRecorder) PlanResourceChange(ctx context.Context, req *tfprotov6.PlanResourceChangeRequest) (*tfprotov6.PlanResourceChangeResponse, error) {
+	resp, err := s.ProviderServer.PlanResourceChange(ctx, req)
+	if resp != nil {
+		s.recorded.addPlanned(resp.Diagnostics)
+	}
+
+	return resp, err
 }
 
 func (s warningsRecorder) ApplyResourceChange(ctx context.Context, req *tfprotov6.ApplyResourceChangeRequest) (*tfprotov6.ApplyResourceChangeResponse, error) {

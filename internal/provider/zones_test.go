@@ -22,6 +22,48 @@ import (
 // heldZoneID is the zone the held transport answers with.
 const heldZoneID = "0a000000-0000-4000-8000-0000000000aa"
 
+func TestSameZone(t *testing.T) {
+	cases := []struct {
+		name     string
+		first    string
+		second   string
+		expected bool
+	}{
+		{
+			name:     "capitals and a dot at the end",
+			first:    "Example.COM.",
+			second:   "example.com",
+			expected: true,
+		},
+		{
+			name:     "another top level domain",
+			first:    "example.com",
+			second:   "example.org",
+			expected: false,
+		},
+		{
+			name:     "no name",
+			first:    "",
+			second:   "example.com",
+			expected: false,
+		},
+		{
+			name:     "the sign for a zone's own name",
+			first:    "@",
+			second:   "example.com",
+			expected: false,
+		},
+	}
+
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			actual := sameZone(testCase.first, testCase.second)
+
+			assert.Equal(t, testCase.expected, actual, "sameZone(%q, %q)", testCase.first, testCase.second)
+		})
+	}
+}
+
 func TestZones_ReadsTheListOnceForEveryone(t *testing.T) {
 	fake := fakesuperspace.New(t)
 	seeded := fake.SeedZone("example.com")
@@ -219,6 +261,148 @@ func TestZones_GivesCopies(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, actual.Records, 1)
 	assert.Equal(t, record.ID, actual.Records[0].ID)
+}
+
+func TestZones_PutRemoveAndDrop(t *testing.T) {
+	fake := fakesuperspace.New(t)
+	seeded := fake.SeedZone("example.com")
+	first := fake.SeedRecord(seeded.ID, models.Record{
+		Type:  models.TypeA,
+		Name:  "www",
+		Value: "192.0.2.1",
+	})
+	second := models.Record{ID: "0c000000-0000-4000-8000-0000000000bb", Value: "192.0.2.2"}
+	copies := newZones(fakeClient(t, fake))
+	values := func() []string {
+		zone, err := copies.read(t.Context(), seeded.ID)
+		require.NoError(t, err)
+
+		found := make([]string, 0, len(zone.Records))
+		for _, record := range zone.Records {
+			found = append(found, record.Value)
+		}
+
+		return found
+	}
+
+	copies.put(seeded.ID, second)
+	copies.remove(seeded.ID, first.ID)
+
+	assert.Empty(t, fake.Requests(), "without a copy")
+	assert.Equal(t, []string{"192.0.2.1"}, values(), "without a copy")
+
+	copies.put(seeded.ID, second)
+
+	assert.Equal(t, []string{"192.0.2.1", "192.0.2.2"}, values(), "after a put of a new record")
+
+	first.Value = "192.0.2.3"
+	copies.put(seeded.ID, first)
+
+	assert.ElementsMatch(t, []string{"192.0.2.2", "192.0.2.3"}, values(), "after a put of a known record")
+
+	copies.remove(seeded.ID, second.ID)
+
+	assert.Equal(t, []string{"192.0.2.3"}, values(), "after a remove")
+	assert.Len(t, fake.Requests(), 1)
+
+	copies.drop(seeded.ID)
+
+	assert.Equal(t, []string{"192.0.2.1"}, values(), "after a drop")
+	assert.Len(t, fake.Requests(), 2)
+}
+
+func TestZones_AWriteDuringAReadIsNotKept(t *testing.T) {
+	cases := []struct {
+		name  string
+		write func(copies *zones)
+	}{
+		{
+			name: "put",
+			write: func(copies *zones) {
+				copies.put(heldZoneID, models.Record{ID: "0c000000-0000-4000-8000-0000000000bb"})
+			},
+		},
+		{
+			name: "remove",
+			write: func(copies *zones) {
+				copies.remove(heldZoneID, "0c000000-0000-4000-8000-0000000000bb")
+			},
+		},
+		{
+			name: "drop",
+			write: func(copies *zones) {
+				copies.drop(heldZoneID)
+			},
+		},
+	}
+
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				transport := newHeldTransport()
+				copies := newZones(transport.client(t))
+				asker := readInBackground(t.Context(), copies)
+				synctest.Wait()
+				waiter := readInBackground(t.Context(), copies)
+				synctest.Wait()
+
+				testCase.write(copies)
+				transport.statuses <- http.StatusOK
+				askerResult, waiterResult := <-asker, <-waiter
+
+				require.NoError(t, askerResult.err)
+				require.NoError(t, waiterResult.err)
+				assert.Equal(t, heldZoneID, waiterResult.zone.ID)
+
+				next := readInBackground(t.Context(), copies)
+				synctest.Wait()
+				transport.statuses <- http.StatusOK
+
+				require.NoError(t, (<-next).err)
+				assert.EqualValues(t, 2, transport.requests.Load())
+			})
+		})
+	}
+}
+
+func TestZones_CreatesInOneZoneGoOneAtATime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		copies := newZones(newHeldTransport().client(t))
+		unlock, err := copies.lockCreates(t.Context(), "first")
+		require.NoError(t, err)
+
+		other, err := copies.lockCreates(t.Context(), "second")
+
+		require.NoError(t, err, "a create in another zone")
+		other()
+
+		ended, cancel := context.WithCancel(t.Context())
+		results := make(chan error, 1)
+		go func() {
+			_, err := copies.lockCreates(ended, "first")
+			results <- err
+		}()
+		synctest.Wait()
+		cancel()
+
+		require.ErrorIs(t, <-results, context.Canceled)
+
+		var entered atomic.Bool
+		go func() {
+			next, err := copies.lockCreates(t.Context(), "first")
+			assert.NoError(t, err)
+			entered.Store(true)
+			next()
+		}()
+		synctest.Wait()
+
+		assert.False(t, entered.Load(), "a second create while the first has the turn")
+
+		unlock()
+		synctest.Wait()
+
+		assert.True(t, entered.Load(), "a second create after the turn was given back")
+	})
 }
 
 // fakeClient returns a client of fake that tries nothing again.
