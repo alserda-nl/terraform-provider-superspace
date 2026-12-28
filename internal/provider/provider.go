@@ -27,6 +27,7 @@ const (
 // providerData is what the provider hands every resource and data source.
 type providerData struct {
 	client *client.Client
+	zones  *zones
 }
 
 // superspaceProvider is the provider block and what it offers.
@@ -113,7 +114,7 @@ func (p *superspaceProvider) Configure(ctx context.Context, req provider.Configu
 		return
 	}
 
-	data := &providerData{client: apiClient}
+	data := &providerData{client: apiClient, zones: newZones(apiClient)}
 	resp.DataSourceData = data
 	resp.ResourceData = data
 }
@@ -123,7 +124,7 @@ func (p *superspaceProvider) Resources(context.Context) []func() resource.Resour
 }
 
 func (p *superspaceProvider) DataSources(context.Context) []func() datasource.DataSource {
-	return nil
+	return []func() datasource.DataSource{newZoneDataSource}
 }
 
 // withOrigin returns err's text, and for a value the provider block did not give, the variable it came from.
