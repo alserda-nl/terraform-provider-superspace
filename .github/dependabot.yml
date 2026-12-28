@@ -1,0 +1,18 @@
+# Dependabot looks once a week for newer versions of the actions the workflows use and of the Go modules,
+# and puts them in one pull request.
+version: 2
+multi-ecosystem-groups:
+  dependencies:
+    schedule:
+      interval: "weekly"
+    commit-message:
+      prefix: "chore"
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    patterns: ["*"]
+    multi-ecosystem-group: "dependencies"
+  - package-ecosystem: "gomod"
+    directory: "/"
+    patterns: ["*"]
+    multi-ecosystem-group: "dependencies"
