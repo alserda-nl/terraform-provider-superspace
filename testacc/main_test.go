@@ -1,14 +1,18 @@
-// Package testacc runs Terraform against the provider and a fake Superspace of each test's own.
+// Package testacc runs Terraform against the provider and a fake Superspace of each test's own,
+// or, with SUPERSPACE_REAL_API=1, against the real API in the zone SUPERSPACE_TEST_ZONE names.
 package testacc
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"os"
 	"path"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -25,6 +29,7 @@ import (
 	"github.com/alserda-nl/go-superspace/client"
 	"github.com/alserda-nl/go-superspace/fakesuperspace"
 	"github.com/alserda-nl/go-superspace/models"
+	"github.com/alserda-nl/go-superspace/normalize"
 	"github.com/alserda-nl/terraform-provider-superspace/internal/provider"
 )
 
@@ -33,6 +38,7 @@ const (
 	envAPIKey   = "SUPERSPACE_API_KEY"
 	envEndpoint = "SUPERSPACE_API_URL"
 	envRealAPI  = "SUPERSPACE_REAL_API"
+	envTestZone = "SUPERSPACE_TEST_ZONE"
 )
 
 // zoneName is the zone a fake's backend seeds.
@@ -41,9 +47,194 @@ const zoneName = "example.com"
 // deadEndpoint is where a provider block without an endpoint goes in a test: nothing listens there.
 const deadEndpoint = "http://127.0.0.1:1/api"
 
+// The test zone.
+const (
+	// superspaceAPI is the API's own address, which a run in the test zone calls through the guard.
+	superspaceAPI = "https://control.superspace.nl/api"
+	// markerName is the TXT record that marks a zone as one tests may write in; its value is the zone's own name.
+	markerName = "_superspace-test-zone"
+	// zoneTimeout bounds each check of the test zone, and outlasts the client's wait after a 429.
+	zoneTimeout = 15 * time.Minute
+)
+
+// leftover matches the label of a run of these tests, where it is not part of a longer word.
+var leftover = regexp.MustCompile(`(?i)(^|[^a-z0-9])t-[0-9a-f]{6}([^0-9a-f]|$)`)
+
+// testZone is the backend every test shares in a run in the test zone; nil against the fake.
+//
+//nolint:gochecknoglobals // made once per run by TestMain, read by the tests
+var testZone *backend
+
 func TestMain(m *testing.M) {
 	isolateEnvironment()
-	os.Exit(m.Run())
+	os.Exit(run(m))
+}
+
+// run runs the tests and returns their exit code. In the test zone it returns 1 when the zone cannot
+// be used, is not as it was after the tests, or the guard refused a request.
+func run(m *testing.M) int {
+	if os.Getenv(envRealAPI) != "1" || os.Getenv(resource.EnvTfAcc) == "" {
+		return m.Run()
+	}
+
+	b, err := checkedTestZone(superspaceAPI, os.Getenv(envAPIKey), os.Getenv(envTestZone))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "testacc: no test ran: %v\n", err)
+		return 1
+	}
+	defer b.proxy.Close()
+	if err := b.guardByDefault(); err != nil {
+		fmt.Fprintf(os.Stderr, "testacc: no test ran: %v\n", err)
+		return 1
+	}
+
+	fmt.Printf("target: the real API, in the zone %q\n", b.zone.Name)
+	testZone = b
+	code := m.Run()
+
+	ctx, cancel := context.WithTimeout(context.Background(), zoneTimeout)
+	defer cancel()
+	if err := b.checkUnchanged(ctx); err != nil {
+		fmt.Fprintf(os.Stderr, "testacc: after the tests: %v\n", err)
+		code = 1
+	}
+	if refused := b.guard.refusals(); len(refused) > 0 {
+		fmt.Fprintf(os.Stderr, "testacc: the guard refused:\n%s\n", strings.Join(refused, "\n"))
+		code = 1
+	}
+
+	return code
+}
+
+// checkedTestZone returns the backend of the zone called name at the API at endpoint, once the zone
+// holds its marker and nothing an earlier run left behind. Its proxy is the guard in front of endpoint.
+func checkedTestZone(endpoint, apiKey, name string) (*backend, error) {
+	if apiKey == "" || name == "" {
+		return nil, fmt.Errorf("the test zone needs %s and %s", envAPIKey, envTestZone)
+	}
+
+	random := make([]byte, 3)
+	if _, err := rand.Read(random); err != nil {
+		return nil, err
+	}
+	label := fmt.Sprintf("t-%x", random)
+
+	zoneGuard, guardProxy, err := newGuard(endpoint, label)
+	if err != nil {
+		return nil, err
+	}
+
+	b, err := openTestZone(zoneGuard, guardProxy, apiKey, name)
+	if err != nil {
+		guardProxy.Close()
+		return nil, err
+	}
+
+	return b, nil
+}
+
+// openTestZone reads the zone called name through the guard and checks that the tests may write in it.
+func openTestZone(zoneGuard *guard, guardProxy *proxy, apiKey, name string) (*backend, error) {
+	apiClient, err := client.New(apiKey, client.WithEndpoint(guardProxy.api))
+	if err != nil {
+		return nil, err
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), zoneTimeout)
+	defer cancel()
+
+	listed, err := apiClient.Zones.ByName(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	// The guard passes a read of this zone only from here on.
+	zoneGuard.zoneID = listed.ID
+
+	zone, err := apiClient.Zones.Get(ctx, listed.ID)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkWritable(*zone); err != nil {
+		return nil, err
+	}
+
+	return &backend{
+		zone:   *zone,
+		proxy:  guardProxy,
+		client: apiClient,
+		guard:  zoneGuard,
+		label:  zoneGuard.label,
+		before: zone.Records,
+	}, nil
+}
+
+// checkWritable refuses a zone that is not marked as a test zone, and one an earlier run left records in.
+func checkWritable(zone models.Zone) error {
+	marked := false
+	var left []string
+	for _, record := range zone.Records {
+		if leftover.MatchString(record.Name) || leftover.MatchString(record.Value) {
+			left = append(left, fmt.Sprintf("%s %q with the value %q (ID %s)", record.Type, record.Name, record.Value, record.ID))
+		}
+
+		marked = marked || (record.Type == models.TypeTXT &&
+			normalize.SameName(zone.Name, record.Name, markerName) &&
+			normalize.SameValue(models.TypeTXT, record.Value, zone.Name))
+	}
+	if !marked {
+		return fmt.Errorf("the zone %q has no TXT record %s with its name as the value", zone.Name, markerName)
+	}
+	if len(left) > 0 {
+		return fmt.Errorf(
+			"the zone holds %d records an earlier run left: %s; delete them in Superspace and run again",
+			len(left),
+			strings.Join(left, ", "),
+		)
+	}
+
+	return nil
+}
+
+// guardByDefault makes the guard the address of a provider block that names none.
+func (b *backend) guardByDefault() error {
+	return os.Setenv(envEndpoint, b.proxy.api)
+}
+
+// checkUnchanged fails when the zone does not hold the records it held when the run started, each
+// with the value it had.
+func (b *backend) checkUnchanged(ctx context.Context) error {
+	zone, err := b.client.Zones.Get(ctx, b.zone.ID)
+	if err != nil {
+		return fmt.Errorf("reading the test zone: %w", err)
+	}
+
+	now := make(map[string]models.Record, len(zone.Records))
+	for _, record := range zone.Records {
+		now[record.ID] = record
+	}
+
+	var differences []error
+	for _, was := range b.before {
+		record, there := now[was.ID]
+		delete(now, was.ID)
+		switch {
+		case !there:
+			differences = append(differences, fmt.Errorf("the record %s, %s %q, is gone", was.ID, was.Type, was.Name))
+		// The whole record, so that a change of any field shows.
+		case !reflect.DeepEqual(was, record):
+			holds, holdsErr := json.Marshal(record)
+			held, heldErr := json.Marshal(was)
+			if err := errors.Join(holdsErr, heldErr); err != nil {
+				return err
+			}
+			differences = append(differences, fmt.Errorf("the record %s, %s %q, changed: it holds %s, not %s", was.ID, was.Type, was.Name, holds, held))
+		}
+	}
+	for _, record := range now {
+		differences = append(differences, fmt.Errorf("the record %s, %s %q, was left behind", record.ID, record.Type, record.Name))
+	}
+
+	return errors.Join(differences...)
 }
 
 // isolateEnvironment sets SUPERSPACE_API_URL to deadEndpoint, and unsets SUPERSPACE_API_KEY unless SUPERSPACE_REAL_API is 1.
@@ -61,25 +252,40 @@ type backend struct {
 	zone models.Zone
 	// fake is nil against the test zone.
 	fake *fakesuperspace.Server
-	// proxy is what the provider under test calls: in front of the fake.
+	// proxy is what the provider under test calls: in front of the fake, or the guard.
 	proxy *proxy
 	// client makes and reads records for a test; against the fake it calls the fake itself.
 	client *client.Client
+	// guard is nil against the fake.
+	guard *guard
+	// label is in the name or the value of every record a run in the test zone makes; empty against the fake.
+	label string
+	// before are the test zone's records when the run started.
+	before []models.Record
 }
 
-// newBackend returns a fake of the test's own. Without TF_ACC the test skips.
+// newBackend returns the test zone in a run there, and a fake of the test's own otherwise. Without
+// TF_ACC the test skips.
 func newBackend(t *testing.T) *backend {
 	t.Helper()
+
+	if testZone != nil {
+		return testZone
+	}
 
 	return newFake(t)
 }
 
-// newFake returns a fake with one zone, example.com, behind a proxy. Without TF_ACC the test skips.
+// newFake returns a fake with one zone, example.com, behind a proxy. It skips without TF_ACC, and in
+// a run in the test zone.
 func newFake(t *testing.T) *backend {
 	t.Helper()
 
 	if os.Getenv(resource.EnvTfAcc) == "" {
 		t.Skipf("Terraform tests skipped unless env '%s' set", resource.EnvTfAcc)
+	}
+	if testZone != nil {
+		t.Skip("runs against the fake only")
 	}
 
 	fake := fakesuperspace.New(t)
@@ -112,22 +318,25 @@ func apiOf(t *testing.T, address string) string {
 	return endpoint
 }
 
-// providerBlock returns the provider block with the proxy's address, the fake's key and arguments, one a line.
+// providerBlock returns the provider block with the proxy's address and arguments, one a line. It
+// names the fake's key, and none against the test zone, whose key stays in the environment.
 func (b *backend) providerBlock(arguments ...string) string {
-	lines := append(
-		[]string{
-			fmt.Sprintf("endpoint = %q", b.proxy.api),
-			fmt.Sprintf("api_key = %q", fakesuperspace.APIKey),
-		},
-		arguments...,
-	)
+	lines := []string{fmt.Sprintf("endpoint = %q", b.proxy.api)}
+	if b.fake != nil {
+		lines = append(lines, fmt.Sprintf("api_key = %q", fakesuperspace.APIKey))
+	}
+	lines = append(lines, arguments...)
 
 	return fmt.Sprintf("provider \"superspace\" {\n  %s\n}\n", strings.Join(lines, "\n  "))
 }
 
-// name returns the name a test gives a record it makes: base as given.
+// name returns the name a test gives a record it makes: base, in the test zone under the run's label.
 func (b *backend) name(base string) string {
-	return base
+	if b.label == "" {
+		return base
+	}
+
+	return fmt.Sprintf("%s.%s", base, b.label)
 }
 
 // makeRecord creates a record through the backend's client and deletes it when the test ends; one that is gone by then counts as deleted.
