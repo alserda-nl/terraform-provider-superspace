@@ -251,15 +251,16 @@ func TestRecordImport_TheRootByAtByAnEmptyNameAndByID(t *testing.T) {
 
 func TestRecordImport_SeveralRecordsFailWithTheirIDs(t *testing.T) {
 	b := newBackend(t)
-	first := b.makeRecord(t, models.RecordCreate{
-		Type:  models.TypeA,
-		Name:  b.name("www"),
-		Value: "192.0.2.1",
-	})
+	// The error lists the records by value, in whatever order Superspace gives them.
 	second := b.makeRecord(t, models.RecordCreate{
 		Type:  models.TypeA,
 		Name:  b.name("www"),
 		Value: "192.0.2.2",
+	})
+	first := b.makeRecord(t, models.RecordCreate{
+		Type:  models.TypeA,
+		Name:  b.name("www"),
+		Value: "192.0.2.1",
 	})
 	config := b.providerBlock() + b.record("test", "www", "A", "192.0.2.1")
 
@@ -304,14 +305,14 @@ func TestRecordImport_SaysWhatIsWrongWithAnID(t *testing.T) {
 		},
 		{
 			name:   "another value",
-			values: []string{"192.0.2.1", "192.0.2.2"},
+			values: []string{"192.0.2.2", "192.0.2.1"},
 			id:     "www/A/192.0.2.9",
 			expected: func(ids []string) string {
 				return fmt.Sprintf(
 					`zone %q holds no A record "www" with that value; it holds "192.0.2.1" (ID %s), "192.0.2.2" (ID %s)`,
 					zoneName,
-					ids[0],
 					ids[1],
+					ids[0],
 				)
 			},
 		},

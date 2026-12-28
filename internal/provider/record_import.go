@@ -1,9 +1,11 @@
 package provider
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -97,6 +99,11 @@ func (r *recordResource) imported(ctx context.Context, zone models.Zone, id impo
 		// A slash in a name moves its second half to where the type stands.
 		return models.Record{}, fmt.Errorf("%q is none of %s, in capitals; a record whose name holds a slash is imported by zone/record-id", id.recordType, typeNames())
 	}
+
+	// Superspace promises no order, and the errors below list the records.
+	slices.SortFunc(zone.Records, func(a, b models.Record) int {
+		return cmp.Or(strings.Compare(a.Value, b.Value), strings.Compare(a.ID, b.ID))
+	})
 
 	var named, found []models.Record
 	for _, record := range zone.Records {
