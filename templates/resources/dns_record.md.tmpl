@@ -18,6 +18,16 @@ One resource is one record, so a name with two addresses is two resources.
 
 {{ tffile .ExampleFile }}
 
+## Import
+
+A record is imported by `zone/name/type`, by `zone/name/type/value` when the name holds several records of that type, or by `zone/record-id`. An empty name or `@` is the zone's root. The type is in capitals.
+
+{{ codefile "shell" .ImportFile }}
+
+An `import` block takes the same IDs.
+
+A record that shares its value with another, such as two `MX` records with one host and two priorities, is imported by `zone/record-id` only, and so is a record whose name holds a slash.
+
 ## Spellings
 
 A dot after a CNAME's value, capitals in a zone, a name or a host name, and `@` for the zone's root are spellings of the same thing, and never a change.
